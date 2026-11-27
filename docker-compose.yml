@@ -1,0 +1,95 @@
+name: wagering
+
+x-app-env: &app-env
+  NODE_ENV: production
+  LOG_LEVEL: info
+  DATABASE_URL: postgresql://wagering:wagering@postgres:5432/wagering
+  DB_POOL_MAX: "10"
+  AWS_REGION: us-east-1
+  AWS_ENDPOINT_URL: http://localstack:4566
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  SQS_WAGER_QUEUE_NAME: wager-transactions.fifo
+  SQS_WAGER_DLQ_NAME: wager-transactions-dlq.fifo
+  SQS_EVENTS_QUEUE_NAME: wagering-events.fifo
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: wagering
+      POSTGRES_PASSWORD: wagering
+      POSTGRES_DB: wagering
+    command: ["postgres", "-c", "max_connections=200"]
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wagering -d wagering"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # LocalStack 4.9 is the last release that runs without an auth token; pinned on purpose.
+  localstack:
+    image: localstack/localstack:4.9
+    environment:
+      SERVICES: sqs
+      SQS_ENDPOINT_STRATEGY: path
+      EAGER_SERVICE_LOADING: "1"
+    ports:
+      - "4566:4566"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:4566/_localstack/health | grep -q '\"sqs\": \"\\(available\\|running\\)\"'"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  # One-shot: schema migrations + queue provisioning, before any app instance starts.
+  migrate:
+    image: wagering-app:latest
+    build: .
+    environment:
+      <<: *app-env
+    command: ["sh", "-c", "bun scripts/migrate.ts up && bun scripts/setup-sqs.ts"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    restart: "no"
+
+  # Three identical instances: HTTP API + SQS consumer + outbox publisher + pending-reference worker.
+  app:
+    image: wagering-app:latest
+    environment:
+      <<: *app-env
+      PORT: "3000"
+    deploy:
+      replicas: 3
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://localhost:3000/health/ready'); process.exit(r.ok ? 0 : 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 5s
+
+  # Round-robin load balancer in front of the instances.
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "3000:80"
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
