@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: 1.4.5
+
+jobs:
+  static:
+    name: Typecheck + unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run test:unit
+
+  integration:
+    name: Integration + concurrency (PostgreSQL + LocalStack)
+    runs-on: ubuntu-latest
+    needs: static
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: wagering
+          POSTGRES_PASSWORD: wagering
+          POSTGRES_DB: wagering_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wagering -d wagering_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      localstack:
+        # Last LocalStack release that runs without an auth token.
+        image: localstack/localstack:4.9
+        env:
+          SERVICES: sqs
+          SQS_ENDPOINT_STRATEGY: path
+          EAGER_SERVICE_LOADING: "1"
+        ports:
+          - 4566:4566
+        options: >-
+          --health-cmd "curl -fs http://localhost:4566/_localstack/health | grep -q sqs"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 40
+    env:
+      TEST_DATABASE_URL: postgresql://wagering:wagering@localhost:5432/wagering_test
+      TEST_AWS_ENDPOINT_URL: http://localhost:4566
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - name: Integration tests
+        run: bun run test:integration
+      - name: Concurrency tests (parallel requests, 3 processes, SIGKILL)
+        run: bun run test:concurrency
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    needs: static
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t wagering-app:ci .
+      - name: Smoke-check the image boots its runtime
+        run: docker run --rm wagering-app:ci bun -e "await import('./src/app.module.ts'); console.log('module graph ok')"
